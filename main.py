@@ -55,6 +55,8 @@ def drop_dominated(masks):
 
 def solve_one(universe, subsets):
     """Minimum number of subsets covering 0..universe-1, or -1."""
+    if universe == 0:
+        return 0  # the empty universe needs no subsets
     full = (1 << universe) - 1
     # Ignore bits outside the universe and empty subsets.
     masks = [m & full for m in subsets if m & full]
