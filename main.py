@@ -1,16 +1,38 @@
 """Exact minimum set cover solver.
 
-Reads T instances from stdin. Each instance gives a universe size U and
-M subsets; the answer printed per instance is the smallest number of
-subsets covering every element, or -1 when some element is uncoverable.
+Input format (stdin, whitespace-separated integers):
+    T                  -- number of instances
+    For each instance:
+        U M            -- universe size U (elements 0..U-1), M subsets
+        then M lines, each: k e1 e2 ... ek   (a subset of k elements)
 
-Method: bitmask branch and bound. Duplicate and dominated subsets are
-dropped, elements covered by a single subset force that subset, a greedy
-cover gives the first upper bound, and the search branches on the
-uncovered element with the fewest covering subsets. Two lower bounds
-prune the search: a counting bound (uncovered elements over the largest
-new coverage) and a packing bound (elements no two of which one subset
-can cover together each need their own subset).
+Output (stdout): one line per instance with the smallest number of
+subsets whose union is the whole universe, or -1 if some element
+belongs to no subset.
+
+Algorithm
+---------
+Subsets are stored as Python integer bitmasks, so union / difference /
+population count are single big-int operations.
+
+1.  Preprocessing: empty and duplicate subsets are dropped, and so is
+    every dominated subset (one that is a subset of another -- swapping
+    it for the larger one never hurts a cover).
+2.  Forced subsets: if an uncovered element belongs to exactly one
+    remaining subset, every cover must take that subset.  Take it,
+    mark its elements covered, and repeat.
+3.  Branch and bound on what is left (remapped to dense element ids):
+    a greedy cover gives an initial upper bound, then a depth-first
+    search branches on the uncovered element with the fewest covering
+    subsets, trying the subsets that cover the most new elements first.
+    Two admissible lower bounds prune the search:
+      * counting bound -- uncovered elements divided by the largest
+        number of new elements any single subset can still add;
+      * packing bound -- a greedily built set of uncovered elements no
+        two of which can be covered by one subset; each needs its own
+        subset.
+    Because both bounds never overestimate, the surviving best value
+    is the proven optimum.
 """
 
 import sys
@@ -18,96 +40,93 @@ import sys
 sys.setrecursionlimit(10000)
 
 
-def solve_one(universe, subsets):
-    full = (1 << universe) - 1
-    # Drop empty and duplicate subsets; impossible if union is not full.
-    masks = list({m for m in subsets if m})
-    union = 0
-    for m in masks:
-        union |= m
-    if union != full:
-        return -1
-    # Drop dominated subsets: m is useless if another subset covers a
-    # superset of m (keeping one copy of each maximal mask).
-    masks.sort(key=int.bit_count, reverse=True)
+def drop_dominated(masks):
+    """Keep only maximal masks: drop any mask contained in another."""
+    masks = sorted(set(masks), key=int.bit_count, reverse=True)
     kept = []
-    for m in masks:
-        for k in kept:
-            if m & ~k == 0:
+    for mask in masks:
+        for bigger in kept:
+            if mask & ~bigger == 0:  # mask is a subset of bigger
                 break
         else:
-            kept.append(m)
-    masks = kept
+            kept.append(mask)
+    return kept
 
+
+def solve_one(universe, subsets):
+    """Minimum number of subsets covering 0..universe-1, or -1."""
+    full = (1 << universe) - 1
+    # Ignore bits outside the universe and empty subsets.
+    masks = [m & full for m in subsets if m & full]
+
+    union = 0
+    for mask in masks:
+        union |= mask
+    if union != full:
+        return -1  # some element is in no subset at all
+
+    masks = drop_dominated(masks)
+
+    # --- forced subsets -------------------------------------------------
     forced = 0
     covered = 0
-    # Repeatedly force subsets that are the only cover of some element.
-    while True:
+    while covered != full:
+        # For each uncovered element, how many subsets cover it, and
+        # (if exactly one) which subset that is.
         counts = [0] * universe
-        last = [-1] * universe
-        for i, m in enumerate(masks):
-            rest = m & ~covered
+        only = [-1] * universe
+        for i, mask in enumerate(masks):
+            rest = mask & ~covered
             while rest:
                 bit = rest & -rest
-                e = bit.bit_length() - 1
-                counts[e] += 1
-                last[e] = i
+                element = bit.bit_length() - 1
+                counts[element] += 1
+                only[element] = i
                 rest ^= bit
         pick = -1
-        for e in range(universe):
-            if not (covered >> e) & 1 and counts[e] == 1:
-                pick = last[e]
+        for element in range(universe):
+            if not (covered >> element) & 1 and counts[element] == 1:
+                pick = only[element]
                 break
         if pick < 0:
-            break
+            break  # nothing forced any more
         forced += 1
-        covered |= masks[pick]
-        masks.pop(pick)
-        if covered == full:
-            return forced
+        covered |= masks.pop(pick)
     if covered == full:
         return forced
 
-    # Restrict to still-uncovered elements, remapped to dense indices.
+    # --- remap the still-uncovered elements to dense ids 0..n-1 --------
     remaining = [e for e in range(universe) if not (covered >> e) & 1]
     n = len(remaining)
-    remap = {e: i for i, e in enumerate(remaining)}
+    remap = {element: i for i, element in enumerate(remaining)}
     dense = []
-    for m in masks:
-        d = 0
-        rest = m & ~covered
+    for mask in masks:
+        shrunk = 0
+        rest = mask & ~covered
         while rest:
             bit = rest & -rest
-            d |= 1 << remap[bit.bit_length() - 1]
+            shrunk |= 1 << remap[bit.bit_length() - 1]
             rest ^= bit
-        if d:
-            dense.append(d)
-    dense = list(set(dense))
-    dense.sort(key=int.bit_count, reverse=True)
-    kept = []
-    for m in dense:
-        for k in kept:
-            if m & ~k == 0:
-                break
-        else:
-            kept.append(m)
-    masks = kept
+        if shrunk:
+            dense.append(shrunk)
+    masks = drop_dominated(dense)
     full = (1 << n) - 1
 
-    # coverers[e]: indices of subsets containing e.
-    # together[e]: elements sharing some subset with e (packing bound).
+    # coverers[e] = indices of subsets containing e.
+    # together[e] = bitmask of elements sharing some subset with e;
+    # used by the packing bound.
     coverers = [[] for _ in range(n)]
     together = [0] * n
-    for i, m in enumerate(masks):
-        rest = m
+    for i, mask in enumerate(masks):
+        rest = mask
         while rest:
             bit = rest & -rest
-            e = bit.bit_length() - 1
-            coverers[e].append(i)
-            together[e] |= m
+            element = bit.bit_length() - 1
+            coverers[element].append(i)
+            together[element] |= mask
             rest ^= bit
 
-    # Greedy upper bound.
+    # --- greedy upper bound ---------------------------------------------
     best = 0
     uncovered = full
     while uncovered:
@@ -115,8 +134,7 @@ def solve_one(universe, subsets):
         uncovered &= ~pick
         best += 1
 
-    # Branch and bound. The packing bound is the stronger prune on most
-    # instances; the counting bound is nearly free, so apply both.
+    # --- branch and bound ------------------------------------------------
     def search(uncovered, chosen):
         nonlocal best
         if not uncovered:
@@ -125,8 +143,9 @@ def solve_one(universe, subsets):
             return
         if chosen + 1 >= best:
             return
-        # Packing bound: greedily collect uncovered elements pairwise
-        # impossible to cover with one subset.
+
+        # Packing bound: collect uncovered elements pairwise impossible
+        # to cover with a single subset.
         pool = uncovered
         packing = 0
         while pool:
@@ -135,31 +154,32 @@ def solve_one(universe, subsets):
             if chosen + packing >= best:
                 return
             pool &= ~together[bit.bit_length() - 1]
+
         # Counting bound.
-        widest = 0
-        for m in masks:
-            c = (m & uncovered).bit_count()
-            if c > widest:
-                widest = c
-        need = -(-uncovered.bit_count() // widest)
+        widest = max((m & uncovered).bit_count() for m in masks)
+        need = -(-uncovered.bit_count() // widest)  # ceil division
         if chosen + need >= best:
             return
-        # Branch on the uncovered element with fewest covering subsets.
+
+        # Branch on the uncovered element with fewest covering subsets
+        # (the hardest element to satisfy).
         branch = None
         rest = uncovered
         while rest:
             bit = rest & -rest
-            e = bit.bit_length() - 1
-            options = coverers[e]
+            options = coverers[bit.bit_length() - 1]
             if branch is None or len(options) < len(branch):
                 branch = options
-                if len(options) == 2:
+                if len(options) == 2:  # cannot do better than 2 here
                     break
             rest ^= bit
-        # Try the subsets covering the most new elements first so good
-        # solutions (and tighter bounds) arrive early.
+
+        # Try subsets covering the most new elements first, so good
+        # solutions (and tighter bounds) are found early.
         ordered = sorted(
-            branch, key=lambda i: (masks[i] & uncovered).bit_count(), reverse=True
+            branch,
+            key=lambda i: (masks[i] & uncovered).bit_count(),
+            reverse=True,
         )
         for i in ordered:
             search(uncovered & ~masks[i], chosen + 1)
@@ -173,21 +193,21 @@ def main():
     if not data:
         return
     pos = 1
-    out = []
+    answers = []
     for _ in range(data[0]):
         universe, count = data[pos], data[pos + 1]
         pos += 2
         subsets = []
         for _ in range(count):
-            k = data[pos]
+            size = data[pos]
             pos += 1
             mask = 0
-            for e in data[pos:pos + k]:
-                mask |= 1 << e
-            pos += k
+            for element in data[pos:pos + size]:
+                mask |= 1 << element
+            pos += size
             subsets.append(mask)
-        out.append(str(solve_one(universe, subsets)))
-    sys.stdout.write("\n".join(out) + "\n")
+        answers.append(str(solve_one(universe, subsets)))
+    sys.stdout.write("\n".join(answers) + "\n")
 
 
 if __name__ == "__main__":
